@@ -32,6 +32,7 @@ from .sanitizer import (
     UUID_LOWER_RE,
     QuarantineConfig,
     build_digest_bytes,
+    build_fence_pair,
     fold_for_detection,
     has_dangerous_source_name_char,
     is_valid_iso8601,
@@ -148,6 +149,7 @@ def run_quarantine(
     quarantine_root: str,
     output_format: str = "markdown",
     config: QuarantineConfig | None = None,
+    fence_token: str | None = None,
 ) -> dict[str, Any]:
     """Run full confined quarantine sanitization and atomically write digest + report."""
     if output_format not in DIGEST_FILENAMES:
@@ -155,6 +157,7 @@ def run_quarantine(
     if not isinstance(quarantine_root, str) or not quarantine_root:
         raise QuarantineError("invalid_quarantine_root")
 
+    tok, fence_open, fence_close = build_fence_pair(fence_token)
     base_cfg = config if config is not None else QuarantineConfig()
 
     safe_in = validate_confined_path(
@@ -465,6 +468,7 @@ def run_quarantine(
         source_count=allowlist_cfg["source_count"],
         counters=counters,
         output_format=output_format,
+        fence_token=tok,
     )
     digest_sha256 = hashlib.sha256(digest_bytes).hexdigest()
 
@@ -472,9 +476,17 @@ def run_quarantine(
     digest_path = os.path.join(safe_out, digest_filename)
     atomic_write_bytes(digest_path, digest_bytes, safe_out, quarantine_root)
 
+    partial = (
+        counters["files_read"] == 0
+        or counters["items_written"] == 0
+        or counters["files_rejected"] > 0
+        or counters["items_rejected"] > 0
+        or bool(counters.get("output_truncated"))
+    )
+
     report: dict[str, Any] = {
         "schema_version": 1,
-        "status": "ok",
+        "status": "partial" if partial else "ok",
         "limits": limits_report,
         "counters": counters,
         "rejection_reasons": dict(sorted(rejection_reasons.items())),
@@ -485,6 +497,9 @@ def run_quarantine(
             "digest_format": output_format,
             "digest_sha256": digest_sha256,
             "digest_bytes": len(digest_bytes),
+            "fence_token": tok,
+            "fence_open": fence_open,
+            "fence_close": fence_close,
         },
     }
     report_bytes = (
@@ -548,17 +563,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     except Exception as exc:
         sys.stderr.write(f"INTERNAL_ERROR: {type(exc).__name__}\n")
-        return 1
+        return 3
 
     c = report["counters"]
+    partial = report["status"] != "ok"
+    status_label = "PARTIAL" if partial else "OK"
     sys.stdout.write(
-        f"OK format={report['output']['digest_format']} "
-        f"files_accepted={c['files_accepted']} files_rejected={c['files_rejected']} "
-        f"items_written={c['items_written']} items_rejected={c['items_rejected']} "
+        f"{status_label} format={report['output']['digest_format']} "
+        f"fence_token={report['output']['fence_token']} "
+        f"files_read={c['files_read']} files_accepted={c['files_accepted']} "
+        f"files_rejected={c['files_rejected']} items_written={c['items_written']} "
+        f"items_rejected={c['items_rejected']} output_truncated={bool(c.get('output_truncated'))} "
         f"invisible={c['invisible_chars_removed']} injections={c['injections_neutralized']} "
         f"secrets={c['secrets_masked']}\n"
     )
-    return 0
+    return 1 if partial else 0
 
 
 if __name__ == "__main__":

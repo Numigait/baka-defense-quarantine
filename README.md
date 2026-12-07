@@ -15,7 +15,7 @@ Coding and productivity agents (Claude, Codex, Gemini, MCP servers) routinely in
 - **Credential Spillage** pulls PEM private keys, API tokens, or URL credentials straight into model prompts and logs.
 - **Host Filesystem Attacks** exploit path traversal, symlinks, NTFS junctions, Windows device names, or TOCTOU swaps during batch ingestion.
 
-`agent-quarantine` enforces a deterministic **O(N) sanitization and strict confinement boundary** that neutralizes hostile payloads, redacts secrets, enforces hard byte/item ceilings, and encapsulates output inside verified `<<<UNTRUSTED_EXTERNAL_DATA>>>` fences.
+`agent-quarantine` enforces a deterministic **O(N) sanitization and strict confinement boundary** that neutralizes hostile payloads, redacts secrets, enforces hard byte/item ceilings, and encapsulates output inside per-pass 16-hex CSPRNG nonce fences (`<<<UNTRUSTED_EXTERNAL_DATA:<16hex>>>>` / `<<<END_UNTRUSTED_EXTERNAL_DATA:<16hex>>>>`).
 
 ---
 
@@ -39,7 +39,7 @@ Untrusted JSON / Text
 │                              │  3. Single- & multi-line (2-8 lines) IPI detection
 │                              │     (EN/FR, homoglyphs, chevrons, HTML unescape)
 │                              │  4. Bounded stack Markdown/HTML/URL neutralization
-│                              │  5. Verified fence encapsulation + UTF-8 byte budget
+│                              │  5. Per-pass 16-hex CSPRNG nonce fences + UTF-8 budget
 └──────────────┬───────────────┘
                ▼
 QUARANTINE_DIGEST.{md,json,txt}  +  quarantine_report.json (leak-free telemetry)
@@ -113,7 +113,11 @@ Supported `--format` values:
 - `json`: writes `QUARANTINE_DIGEST.json` + `quarantine_report.json`
 - `text`: writes `QUARANTINE_DIGEST.txt` + `quarantine_report.json`
 
-Exit codes: `0` success, `2` fail-closed security/confinement violation (`SECURITY_ERROR`), `1` unexpected internal error.
+Exit codes (`0/1/2/3` contract):
+- `0`: clean complete run (`OK`, `>= 1` file read, `>= 1` item written, `0` rejections, not truncated)
+- `1`: partial or empty run (`PARTIAL`, safe output written, but at least one file/item was rejected, zero items were written, or output hit the byte ceiling)
+- `2`: fail-closed security or confinement violation (`SECURITY_ERROR`: traversal, symlink/reparse, invalid allowlist, invalid fence nonce)
+- `3`: unexpected internal error (`INTERNAL_ERROR`)
 
 ---
 

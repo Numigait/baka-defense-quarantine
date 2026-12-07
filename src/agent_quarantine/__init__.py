@@ -8,6 +8,7 @@ from .fs_guard import DuplicateKeyError, QuarantineError
 from .sanitizer import (
     FENCE_CLOSE,
     FENCE_OPEN,
+    FENCE_TOKEN_RE,
     HARD_MAX_ALLOWLIST_BYTES,
     HARD_MAX_FILES,
     HARD_MAX_INPUT_BYTES,
@@ -27,17 +28,19 @@ from .sanitizer import (
     TOKEN_TRUNCATED_DIGEST,
     TOKEN_TRUNCATED_LINE,
     QuarantineConfig,
+    build_fence_pair,
     new_counters,
     sanitize_items,
     sanitize_text,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "__version__",
     "FENCE_OPEN",
     "FENCE_CLOSE",
+    "FENCE_TOKEN_RE",
     "HARD_MAX_ALLOWLIST_BYTES",
     "HARD_MAX_FILES",
     "HARD_MAX_INPUT_BYTES",
@@ -59,6 +62,7 @@ __all__ = [
     "DuplicateKeyError",
     "QuarantineConfig",
     "QuarantineError",
+    "build_fence_pair",
     "load_allowlist",
     "new_counters",
     "run_quarantine",
