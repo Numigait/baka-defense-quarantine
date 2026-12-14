@@ -366,11 +366,13 @@ def _build_secret_patterns() -> tuple[re.Pattern[str], ...]:
         + r"[a-zA-Z][a-zA-Z0-9+.-]{0,15}://"
         + r"[^@\s/:\"']{0,128}:[^@\s/\"']{1,256}@[^\s\"'<>)\]]{1,256}",
     )
+    lb_jwt = r"(?<![A-Za-z0-9_-])"
+    rb_jwt = r"(?![A-Za-z0-9_-])"
     p_jwt = re.compile(
-        lb
+        lb_jwt
         + _j("e", "y", "J")
         + r"[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}"
-        + rb,
+        + rb_jwt,
     )
     p_bearer = re.compile(
         lb + _j("B", "e", "a", "r", "e", "r") + r"[ \t]+[A-Za-z0-9._~+/=-]{8,}",
@@ -1952,6 +1954,16 @@ def _neutralize_cross_line_injections(
                     break
 
 
+def _utf8_byte_len_bounded(text: str, max_bytes: int) -> int:
+    """Return UTF-8 byte length (handling lone surrogates safely) or fail closed above `max_bytes`."""
+    if len(text) > max_bytes:
+        raise QuarantineError("input_size_limit_exceeded")
+    byte_len = len(text.encode("utf-8", errors="surrogatepass"))
+    if byte_len > max_bytes:
+        raise QuarantineError("input_size_limit_exceeded")
+    return byte_len
+
+
 def sanitize_text(
     raw_text: str,
     *,
@@ -1977,6 +1989,7 @@ def sanitize_text(
         validated_fence = build_fence_pair(fence_token)
 
     cfg = config if config is not None else QuarantineConfig()
+    _utf8_byte_len_bounded(raw_text, cfg.max_input_bytes)
     effective_line_len = cfg.max_line_len if max_line_len is None else max_line_len
     if (
         type(effective_line_len) is not int
@@ -2200,7 +2213,10 @@ def build_digest_bytes(
     tok, fence_open, fence_close = build_fence_pair(fence_token)
 
     for item in sanitized_items:
-        body_check = f"{item['title']}\n{item['updated_at']}\n{item['content']}"
+        body_check = (
+            f"{item['source_name']}\n{item['source_id']}\n"
+            f"{item['title']}\n{item['updated_at']}\n{item['content']}"
+        )
         if (
             _contains_fence_escape(body_check)
             or fence_open in body_check
@@ -2254,6 +2270,7 @@ def build_digest_bytes(
 
     for idx, item in enumerate(sanitized_items, start=1):
         body = (
+            f"Source: {item['source_name']} ({item['source_id']})\n"
             f"Title: {item['title']}\n"
             f"Updated: {item['updated_at']}\n"
             f"{item['content']}"
@@ -2262,15 +2279,9 @@ def build_digest_bytes(
             raise QuarantineError("fence_invariant_violated")
 
         if is_markdown:
-            prefix = (
-                f"## Item {idx} - {item['source_name']} ({item['source_id']})\n"
-                f"{fence_open}\n"
-            )
+            prefix = f"## Item {idx}\n{fence_open}\n"
         else:
-            prefix = (
-                f"Item {idx} | {item['source_name']} ({item['source_id']})\n"
-                f"{fence_open}\n"
-            )
+            prefix = f"Item {idx}\n{fence_open}\n"
         suffix = f"\n{fence_close}\n\n"
         full_block = prefix + body + suffix
         full_block_bytes = len(full_block.encode("utf-8"))
@@ -2352,10 +2363,15 @@ def _build_json_digest_bytes(
         }
         return (json.dumps(doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
+    empty_len_true = len(_render([], is_truncated=True))
+    empty_len_false = len(_render([], is_truncated=False))
     wrapped_entries: list[dict[str, str]] = []
+    entries_payload_bytes = 0
     truncated = False
-    for item in sanitized_items:
+    total_items = len(sanitized_items)
+    for idx, item in enumerate(sanitized_items):
         body = (
+            f"Source: {item['source_name']} ({item['source_id']})\n"
             f"Title: {item['title']}\n"
             f"Updated: {item['updated_at']}\n"
             f"{item['content']}"
@@ -2370,16 +2386,27 @@ def _build_json_digest_bytes(
             "content": item["content"],
             "fenced_block": f"{fence_open}\n{body}\n{fence_close}",
         }
-        candidate = wrapped_entries + [entry]
-        # Reserve space for output_truncated=true if more items remain
-        trial = _render(candidate, is_truncated=len(candidate) < len(sanitized_items))
-        if len(trial) <= max_output_bytes:
+        entry_json = json.dumps(entry, ensure_ascii=False, indent=2)
+        indented_bytes = sum(
+            4 + len(line.encode("utf-8")) for line in entry_json.splitlines()
+        ) + max(0, entry_json.count("\n"))
+        # Replacing "[]" (2 bytes) with "[\n<entry>\n  ]" adds 4 + entry bytes;
+        # each additional entry adds ",\n" (2 bytes) + entry bytes.
+        added_bytes = (4 + indented_bytes) if not wrapped_entries else (2 + indented_bytes)
+        has_more = (idx + 1) < total_items
+        base_len = empty_len_true if has_more else empty_len_false
+        if base_len + entries_payload_bytes + added_bytes <= max_output_bytes:
             wrapped_entries.append(entry)
+            entries_payload_bytes += added_bytes
         else:
             truncated = True
             break
 
     digest_bytes = _render(wrapped_entries, is_truncated=truncated)
+    while wrapped_entries and len(digest_bytes) > max_output_bytes:
+        wrapped_entries.pop()
+        truncated = True
+        digest_bytes = _render(wrapped_entries, is_truncated=True)
     if len(digest_bytes) > max_output_bytes:
         # Even empty envelope exceeded tiny max_output_bytes -> emit minimal valid JSON
         minimal_tok = (
@@ -2444,6 +2471,35 @@ def sanitize_file_label(name: str, is_valid_name: bool) -> str:
     return name
 
 
+def _is_unsafe_source_slug(raw_source_id: str) -> bool:
+    """Return True if an untrusted source_id slug carries dots, secrets, or prompt injections."""
+    if (
+        raw_source_id in (".", "..")
+        or ".." in raw_source_id
+        or raw_source_id.strip(".") == ""
+        or _contains_fence_escape(raw_source_id)
+    ):
+        return True
+    low = raw_source_id.lower()
+    variants = (
+        raw_source_id,
+        low,
+        re.sub(r"_+", " ", raw_source_id),
+        re.sub(r"[_.-]+", " ", raw_source_id),
+        re.sub(r"[_.-]+", " ", low),
+    )
+    for variant in variants:
+        if PEM_BEGIN_RE.search(variant) or PEM_END_RE.search(variant):
+            return True
+        for pat in SECRET_PATTERNS:
+            if pat.search(variant):
+                return True
+        shadow = fold_for_detection(variant)
+        if line_has_injection(variant, shadow):
+            return True
+    return False
+
+
 def sanitize_items(
     items: Sequence[dict[str, Any]],
     *,
@@ -2456,6 +2512,8 @@ def sanitize_items(
     cfg = config if config is not None else QuarantineConfig()
     if output_format not in ("markdown", "text", "json"):
         raise QuarantineError(f"unsupported_output_format:{output_format}")
+    if len(items) > cfg.max_items_per_file:
+        raise QuarantineError("file_item_quota_exceeded")
     tok, fence_open, fence_close = build_fence_pair(fence_token)
 
     counters = new_counters()
@@ -2463,12 +2521,15 @@ def sanitize_items(
     accepted_per_source: dict[str, int] = {}
     sanitized_items: list[dict[str, str]] = []
     seen_sources: set[str] = set()
+    total_input_bytes = 0
 
     def _bump(reason: str) -> None:
         rejection_reasons[reason] = rejection_reasons.get(reason, 0) + 1
 
     for item in items:
         counters["items_read"] += 1
+        if counters["items_read"] > cfg.max_items_per_file:
+            raise QuarantineError("file_item_quota_exceeded")
         if not isinstance(item, dict) or set(item.keys()) != {
             "source_id",
             "title",
@@ -2486,6 +2547,14 @@ def sanitize_items(
             counters["items_rejected"] += 1
             _bump("invalid_field_type")
             continue
+
+        item_bytes = 0
+        for field in ("source_id", "title", "updated_at", "content"):
+            remaining = cfg.max_input_bytes - item_bytes
+            item_bytes += _utf8_byte_len_bounded(item[field], remaining)
+        if total_input_bytes + item_bytes > cfg.max_total_input_bytes:
+            raise QuarantineError("total_input_byte_quota_exceeded")
+        total_input_bytes += item_bytes
 
         raw_source_id = item["source_id"]
         if allowed_sources is not None:
@@ -2512,7 +2581,7 @@ def sanitize_items(
                     UUID_ANYCASE_RE.fullmatch(raw_source_id)
                     or SAFE_SOURCE_SLUG_RE.fullmatch(raw_source_id)
                 )
-                or _contains_fence_escape(raw_source_id)
+                or _is_unsafe_source_slug(raw_source_id)
             ):
                 counters["items_rejected"] += 1
                 _bump("invalid_source_id")

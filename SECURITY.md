@@ -14,10 +14,15 @@ enter an LLM, coding agent, or MCP tool context.
      XML/HTML control tags (`<system>`, `<tool_call>`, `<function_call>`, `<script>`, `<iframe>`),
      and common agent/MCP tool-call hijacking identifiers.
 2. **Delimiter / Fence Escape Attacks**
-   - Strictly encapsulates untrusted data between `<<<UNTRUSTED_EXTERNAL_DATA>>>` and
-     `<<<END_UNTRUSTED_EXTERNAL_DATA>>>`, verifying balanced, non-nested fence invariants
-     after neutralizing ASCII, fullwidth, zero-width, HTML-entity, homoglyph, and Unicode
-     chevron (`⋘`, `⋙`, `«`, `»`, etc.) escape attempts.
+   - Strictly encapsulates untrusted data (including untrusted `source_id` metadata) between
+     per-pass 16-hex CSPRNG nonce fences `<<<UNTRUSTED_EXTERNAL_DATA:<16-hex-nonce>>>>` and
+     `<<<END_UNTRUSTED_EXTERNAL_DATA:<16-hex-nonce>>>>`, rejecting static delimiter forms and
+     verifying balanced, non-nested fence invariants after neutralizing ASCII, fullwidth,
+     zero-width, HTML-entity, homoglyph, and Unicode chevron (`⋘`, `⋙`, `«`, `»`, etc.)
+     escape attempts.
+   - When `sanitize_items()` is called without an explicit `allowed_sources` allowlist,
+     untrusted `source_id` slugs are validated fail-closed against traversal dots (`.`, `..`),
+     embedded secret patterns, and prompt-injection variants.
 3. **Unicode Smuggling & Confusable Obfuscation**
    - Strips dangerous invisible/control characters (ZWSP/ZWNJ/ZWJ, Bidi overrides, Unicode
      Tags `U+E0000–U+E007F`, variation selectors, interlinear annotations, combining fillers),
