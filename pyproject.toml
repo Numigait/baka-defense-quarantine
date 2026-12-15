@@ -35,6 +35,11 @@ classifiers = [
 ]
 dependencies = []
 
+[project.urls]
+Homepage = https://github.com/Numigait/baka-defense-quarantine
+Repository = https://github.com/Numigait/baka-defense-quarantine
+Issues = https://github.com/Numigait/baka-defense-quarantine/issues
+
 [project.scripts]
 agent-quarantine = "agent_quarantine.cli:main"
 
